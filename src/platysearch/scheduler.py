@@ -51,20 +51,26 @@ async def get_job_history() -> list[dict]:
 
 async def _start_job(job_type: str) -> JobRun:
     global _current_job
+    if _current_job is not None:
+        raise RuntimeError(f"A job is already running: {_current_job.job_type}")
     job = JobRun(job_type=job_type)
-    # Persist to DB immediately so it shows as "running".
-    from platysearch.database import save_job
-    job.db_id = await save_job(
-        job_type=job.job_type,
-        started_at=job.started_at.isoformat(),
-        finished_at=None,
-        status="running",
-        pages_crawled=0,
-        pages_indexed=0,
-        pages_scored=0,
-        error="",
-    )
     _current_job = job
+    try:
+        # Reserve the job before the database call yields to another task.
+        from platysearch.database import save_job
+        job.db_id = await save_job(
+            job_type=job.job_type,
+            started_at=job.started_at.isoformat(),
+            finished_at=None,
+            status="running",
+            pages_crawled=0,
+            pages_indexed=0,
+            pages_scored=0,
+            error="",
+        )
+    except BaseException:
+        _current_job = None
+        raise
     return job
 
 
@@ -511,10 +517,10 @@ async def _daily_news_refresh() -> None:
     by the next nightly crawl).
     """
     global _nightly_running, _cancel_requested
-    if _current_job is not None:
+    if _nightly_running or _current_job is not None:
         log.warning(
             "Daily news refresh skipped — a job is already running: %s",
-            _current_job.job_type,
+            _current_job.job_type if _current_job else "starting",
         )
         return
 
@@ -597,8 +603,11 @@ async def _daily_news_refresh() -> None:
 async def _nightly_update() -> None:
     """Run a crawl cycle followed by re-indexing and scoring."""
     global _nightly_running, _cancel_requested
-    if _current_job is not None:
-        log.warning("Skipping scheduled crawl — a job is already running: %s", _current_job.job_type)
+    if _nightly_running or _current_job is not None:
+        log.warning(
+            "Skipping scheduled crawl — a job is already running: %s",
+            _current_job.job_type if _current_job else "starting",
+        )
         return
     _nightly_running = True
     _cancel_requested = False
@@ -741,6 +750,43 @@ def _persist_db(db_path: os.PathLike[str] | str) -> None:
 _nightly_running = False
 
 
+async def _url_verification_job() -> None:
+    """Resume a due URL sweep without overlapping the regular indexing jobs."""
+    global _nightly_running, _cancel_requested
+    if _nightly_running or _current_job is not None or not get_settings().crawl_enabled:
+        log.info("URL verification deferred: another job is running or crawling is disabled.")
+        return
+
+    from pathlib import Path
+
+    from platysearch.persistence import persist_database
+    from platysearch.url_verification import verification_due, verify_indexed_urls
+
+    _nightly_running = True
+    job = None
+    try:
+        if not await verification_due():
+            return
+        _cancel_requested = False
+        job = await _start_job("url_verification")
+        checked, hidden, complete = await verify_indexed_urls(cancel_check=is_cancel_requested)
+        log.info("URL verification: checked=%d hidden=%d complete=%s", checked, hidden, complete)
+        persist_dir = Path("/home/data")
+        if persist_dir.is_dir():
+            saved = await asyncio.to_thread(persist_database, get_settings().db_path, persist_dir)
+            if not saved:
+                raise RuntimeError("URL verification snapshot was not published")
+        await _finish_job(job, status="cancelled" if is_cancel_requested() else "completed")
+    except Exception as exc:
+        log.exception("URL verification job failed.")
+        if job is not None:
+            await _finish_job(job, status="failed", error=str(exc))
+        raise
+    finally:
+        _nightly_running = False
+        _cancel_requested = False
+
+
 async def _hourly_refresh() -> None:
     """Re-index and re-score so new pages appear in results quickly."""
     if _nightly_running:
@@ -768,6 +814,9 @@ async def _hourly_refresh() -> None:
         )
         return
 
+    if _nightly_running or _current_job is not None:
+        log.info("Hourly refresh deferred because another job started.")
+        return
     job = await _start_job("hourly_refresh")
     log.info(
         "Hourly refresh: re-indexing and scoring (last=%d, current=%d)\u2026",
@@ -814,6 +863,15 @@ def start_scheduler() -> AsyncIOScheduler:
         id="half_hourly_refresh",
         name="Re-index + score (every 30 min)",
         replace_existing=True,
+    )
+
+    _scheduler.add_job(
+        _url_verification_job,
+        trigger=IntervalTrigger(minutes=30),
+        id="url_verification",
+        name="Verify indexed URLs every 14 days (resumable)",
+        replace_existing=True,
+        next_run_time=datetime.datetime.now(datetime.timezone.utc),
     )
 
     # Daily news / cybersecurity refresh from RSS feeds — 10:00 AM America/Chicago.

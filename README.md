@@ -78,6 +78,13 @@ Copy `.env.example` to `.env` and adjust settings, or set environment variables:
 | `PLATY_HOST` | `0.0.0.0` | Server bind address |
 | `PLATY_PORT` | `8000` | Server port |
 
+The scheduler verifies indexed URLs in resumable, time-limited batches, starting
+another sweep no sooner than 14 days after the previous sweep starts. Confirmed HTTP
+404/410 pages and conservatively detected soft 404s are hidden from search;
+temporary errors and robots.txt disallow rules do not remove results. Previously
+hidden pages are restored when a later check finds working HTML. The sweep
+shares the crawler's `PLATY_CRAWL_ENABLED` switch and resumes after restarts.
+
 ## License
 
 MIT

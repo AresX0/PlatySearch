@@ -314,9 +314,10 @@ async def _run_indexed_search(
                    SUM(tf * (CASE term_id {idf_case} ELSE 1.0 END))
                        AS relevance,
                    COUNT(DISTINCT term_id) AS matched_count
-            FROM postings
-            WHERE term_id IN ({ph2})
-            GROUP BY page_id
+            FROM postings po
+            JOIN pages p ON p.id = po.page_id
+            WHERE term_id IN ({ph2}) AND COALESCE(p.status_code, 200) NOT IN (404, 410)
+            GROUP BY po.page_id
             ORDER BY matched_count DESC, relevance DESC
             LIMIT 200""",
         term_ids,
@@ -435,7 +436,9 @@ async def _image_search(query: str, limit: int = 40) -> list[SearchResult]:
         rows = await db.execute_fetchall(
             f"""SELECT po.page_id, SUM(po.tf) AS relevance
                 FROM postings po
+                JOIN pages p ON p.id = po.page_id
                 WHERE po.term_id IN ({ph2})
+                  AND COALESCE(p.status_code, 200) NOT IN (404, 410)
                   AND EXISTS (SELECT 1 FROM page_images pi WHERE pi.page_id = po.page_id)
                 GROUP BY po.page_id
                 ORDER BY relevance DESC

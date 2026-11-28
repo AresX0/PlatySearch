@@ -93,7 +93,14 @@ async def crawl(
                     return False
 
                 status_code, html = page_data
+                if not 200 <= status_code < 300:
+                    log.info("Skipping HTTP %d: %s", status_code, url)
+                    return False
                 parsed = parse_html(url, html)
+                from platysearch.url_verification import is_soft_404
+                if is_soft_404(parsed.title, parsed.body):
+                    log.info("Skipping soft 404: %s", url)
+                    return False
                 content_type = classify_page(url, parsed.title, html)
 
                 return (url, domain, parsed, html, status_code, content_type, depth)
@@ -266,6 +273,8 @@ async def _fetch_page(
 ) -> tuple[int, str] | None:
     """Fetch a single page, returning (status_code, html) or None."""
     async with session.get(url, allow_redirects=True, max_redirects=5) as resp:
+        if not 200 <= resp.status < 300:
+            return resp.status, ""
         content_type = resp.headers.get("Content-Type", "")
         if "text/html" not in content_type:
             return None
