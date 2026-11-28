@@ -24,6 +24,6 @@ ENV PORT=8000
 ENV PLATY_DB_PATH=/app/data/platysearch.db
 
 COPY entrypoint.sh /app/entrypoint.sh
-RUN chmod +x /app/entrypoint.sh
+RUN sed -i 's/\r$//' /app/entrypoint.sh && chmod +x /app/entrypoint.sh
 
 CMD ["/app/entrypoint.sh"]
